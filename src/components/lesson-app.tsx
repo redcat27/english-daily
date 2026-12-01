@@ -127,8 +127,8 @@ function ReviewCard({
 
   return (
     <div className={"card word review-card" + (open ? " open" : "") + (sentence ? " sentence-card" : "")}>
-      <button className="word-toggle" onClick={() => setOpen((value) => !value)}>
-        <div className="word-top">
+      <div className="word-top">
+        <button className="word-toggle" onClick={() => setOpen((value) => !value)}>
           <div className="word-main">
             <div className="word-en">
               {head}
@@ -142,9 +142,9 @@ function ReviewCard({
               </div>
             ) : null}
           </div>
-          <SpeakerButton text={head} label={sentence ? "朗读句子" : "朗读单词"} phonetic={sentence ? undefined : item.phonetic} />
-        </div>
-      </button>
+        </button>
+        <SpeakerButton text={head} label={sentence ? "朗读句子" : "朗读单词"} phonetic={sentence ? undefined : item.phonetic} />
+      </div>
       {open ? (
         <div className="word-detail">
           {sentence ? null : (
@@ -815,8 +815,8 @@ function WordRow({ item, index }: { item: LessonPayload["words"][number]; index:
   const [mark, setMark] = useState<"known" | "unsure" | null>(null);
   return (
     <div className={"card word" + (open ? " open" : "")}>
-      <button className="word-toggle" onClick={() => setOpen((value) => !value)}>
-        <div className="word-top">
+      <div className="word-top">
+        <button className="word-toggle" onClick={() => setOpen((value) => !value)}>
           <div className="word-main">
             <div className="word-en">
               {item.word}
@@ -827,9 +827,9 @@ function WordRow({ item, index }: { item: LessonPayload["words"][number]; index:
               {item.meaning}
             </div>
           </div>
-          <SpeakerButton text={item.word} label="朗读单词" phonetic={item.phonetic} />
-        </div>
-      </button>
+        </button>
+        <SpeakerButton text={item.word} label="朗读单词" phonetic={item.phonetic} />
+      </div>
       <div className="word-detail">
         <div className="eg">
           <div className="eg-row">
