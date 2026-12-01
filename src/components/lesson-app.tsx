@@ -40,7 +40,8 @@ function SpeakerButton({ text, label, phonetic }: { text: string; label?: string
     }
     setError("");
     stop.current = startPronunciation(text, {
-      forceSystem: forceSystem || state === "error",
+      // 只有用户显式点“使用系统朗读”才用系统音，报错重试也一律走 AI 音色
+      forceSystem,
       speed,
       phonetic,
       cache: { read: ttsCacheGet, write: ttsCachePut },

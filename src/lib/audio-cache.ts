@@ -154,7 +154,8 @@ export async function prefetchAudio(
             speed,
             ...(item.phonetic ? { word: text, phonemes: item.phonetic } : {}),
           }),
-          signal: AbortSignal.timeout(25000),
+          // MiniMax 首次合成可能偏慢，不要过早放弃
+          signal: AbortSignal.timeout(60000),
         });
         if (response.ok && response.headers.get("content-type")?.startsWith("audio/")) {
           const blob = await response.blob();

@@ -31,12 +31,6 @@ function notifySource(source: AudioSource) {
   for (const listener of sourceListeners) listener(source);
 }
 
-export function prefersDeviceSpeech(): boolean {
-  if (typeof window === "undefined") return false;
-  const { userAgent, platform, maxTouchPoints } = window.navigator;
-  return /iPhone|iPad|iPod/.test(userAgent) || (platform === "MacIntel" && maxTouchPoints > 1);
-}
-
 // iOS 解锁：HTMLMediaElement 在用户手势之外调用 play() 会被拒绝。
 // 先在点击手势里同步播一段 50ms 静音，之后异步拿到模型音频也能正常播放。
 let unlocked = false;
@@ -73,20 +67,24 @@ export function unlockAudio() {
     const audio = getModelAudio();
     const url = URL.createObjectURL(silentWav());
     audio.pause();
+    // silentWav 全是零采样，正常音量播放也听不到任何声音，
+    // 所以这里不需要压音量（压音量会让后续真实音频也静音）。
+    audio.muted = false;
+    audio.volume = 1;
     audio.src = url;
-    audio.volume = 0;
     const result = audio.play();
     if (result && typeof result.then === "function") {
       result.catch(() => undefined);
     }
     setTimeout(() => {
       try {
-        audio.removeAttribute("src");
-        URL.revokeObjectURL(url);
+        // 已经被真实音频顶替时才回收静音 URL；
+        // 不清空 src、不调用 load()，避免重置 iOS 的播放解锁状态
+        if (audio.src !== url) URL.revokeObjectURL(url);
       } catch {
         /* ignore */
       }
-    }, 800);
+    }, 1500);
   } catch {
     /* ignore */
   }
@@ -102,7 +100,7 @@ export function primePronunciations(
   speed = 1,
   onProgress?: (loaded: number, total: number) => void
 ) {
-  return prefetchAudio(texts, { concurrency: 6, speed, onDone: onProgress });
+  return prefetchAudio(texts, { concurrency: 8, speed, onDone: onProgress });
 }
 
 // iOS 对游离的 Audio 元素很挑：必须挂在文档里，而且要复用同一个元素，
@@ -130,22 +128,30 @@ function playModelBlob(
   const url = URL.createObjectURL(blob);
   const audio = getModelAudio();
   audio.pause();
+  audio.muted = false;
+  audio.volume = 1;
   audio.src = url;
   registerCleanup(() => {
     audio.onplaying = null;
     audio.onended = null;
     audio.onerror = null;
     audio.pause();
-    audio.removeAttribute("src");
-    URL.revokeObjectURL(url);
+    // 不清空 src：保留 iOS 已解锁的媒体元素，下一段音频可以直接播
+    setTimeout(() => {
+      try {
+        URL.revokeObjectURL(url);
+      } catch {
+        /* ignore */
+      }
+    }, 1000);
   });
   audio.onplaying = () => report("playing");
   audio.onended = () => finish();
-  audio.onerror = () => finish("音频无法播放，请点击“使用系统朗读”。");
+  audio.onerror = () => finish("AI 音频播放失败，请再点一次重试。");
   report("loading");
   const result = audio.play();
   if (result && typeof result.then === "function") {
-    result.catch(() => finish("播放未启动，请点击“使用系统朗读”。"));
+    result.catch(() => finish("播放未启动，请再点一次重试。"));
   }
 }
 
@@ -278,10 +284,11 @@ export function startPronunciation(text: string, options: Options): () => void {
             speed,
             ...(hint ? { word: text, phonemes: hint } : {}),
           }),
-          signal: AbortSignal.any([abort.signal, AbortSignal.timeout(10000)]),
+          // 服务端最长允许 180s，客户端不要过早掐断，避免"加载失败"
+          signal: AbortSignal.any([abort.signal, AbortSignal.timeout(60000)]),
         });
         if (!response.ok || !response.headers.get("content-type")?.startsWith("audio/")) {
-          finish("AI 音频暂时取不到，请稍后再点一次。");
+          finish("AI 音频暂时取不到，请稍后再点一次重试。");
           return;
         }
         blob = await response.blob();

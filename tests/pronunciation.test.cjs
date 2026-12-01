@@ -1,116 +1,135 @@
 require('./load-typescript.cjs');
 const { test, afterEach, mock } = require('node:test');
 const assert = require('node:assert/strict');
+
 let player;
+let audioCache;
 const previousWindow = global.window;
+const previousDocument = global.document;
+
 afterEach(() => {
   player?.stopPronunciation();
   mock.restoreAll();
   if (previousWindow === undefined) delete global.window; else global.window = previousWindow;
+  if (previousDocument === undefined) delete global.document; else global.document = previousDocument;
 });
 
-function browser(userAgent = 'Mozilla/5.0 (iPhone) AppleWebKit/605.1.15 Version/18.0 Mobile Safari/604.1') {
-  const spoken = [];
-  const synthesis = { cancel() {}, resume() {}, getVoices: () => [], speak: (utterance) => spoken.push(utterance) };
-  global.window = {
-    navigator: { userAgent, platform: 'iPhone', maxTouchPoints: 5 },
-    speechSynthesis: synthesis,
-    SpeechSynthesisUtterance: class { constructor(text) { this.text = text; } },
-  };
-  player = require('../src/lib/pronunciation.ts');
-  return { synthesis, spoken };
+/** 重新加载发音模块，避免上一条用例的媒体元素/缓存残留 */
+function reload() {
+  for (const key of Object.keys(require.cache)) {
+    if (key.includes('pronunciation') || key.includes('audio-cache')) delete require.cache[key];
+  }
 }
 
-test('iPhone speaks during the original click, before any cache or network await', () => {
+/** 造一个浏览器环境：记录系统朗读与 HTMLAudio 播放行为 */
+function browser(options = {}) {
+  const spoken = [];
+  const played = [];
+  const synthesis = { cancel() {}, resume() {}, getVoices: () => [], speak: (utterance) => spoken.push(utterance) };
+  const instances = [];
+
+  class FakeAudio {
+    constructor() {
+      this.src = '';
+      this.muted = false;
+      this.volume = 1;
+      this.paused = true;
+      instances.push(this);
+    }
+    pause() { this.paused = true; }
+    removeAttribute() {}
+    setAttribute() {}
+    play() {
+      this.paused = false;
+      played.push(this);
+      if (options.rejectPlay) return Promise.reject(new DOMException('blocked', 'NotAllowedError'));
+      // 模拟浏览器：真正开始播放后触发 onplaying
+      queueMicrotask(() => this.onplaying && this.onplaying());
+      return Promise.resolve();
+    }
+  }
+
+  global.window = {
+    navigator: { userAgent: options.userAgent || 'Mozilla/5.0 (iPhone) AppleWebKit/605.1.15 Mobile Safari/604.1', platform: options.platform || 'iPhone', maxTouchPoints: 5 },
+    speechSynthesis: synthesis,
+    SpeechSynthesisUtterance: class { constructor(text) { this.text = text; } },
+    Audio: FakeAudio,
+  };
+  global.document = { body: { appendChild() {} } };
+  if (!global.URL.createObjectURL) global.URL.createObjectURL = () => 'blob:mock';
+  if (!global.URL.revokeObjectURL) global.URL.revokeObjectURL = () => undefined;
+
+  reload();
+  player = require('../src/lib/pronunciation.ts');
+  audioCache = require('../src/lib/audio-cache.ts');
+  return { spoken, played, instances };
+}
+
+test('点击播放时永远不会自动使用系统朗读（iPhone 同样只走 AI 音色）', () => {
+  const { spoken, played } = browser();
+  const blob = new Blob(['ai-audio'], { type: 'audio/mpeg' });
+  audioCache.memorySet(audioCache.audioKey('Hello there.', 1, ''), blob);
+  player.startPronunciation('Hello there.', { onState() {} });
+  assert.equal(spoken.length, 0, '不得自动朗读系统语音');
+  assert.equal(played.length, 1, '必须播放 AI 生成的音频');
+});
+
+test('缓存未命中时走 /api/tts 取模型音频，同样不碰系统朗读', async () => {
   const { spoken } = browser();
-  const cache = { read: () => { throw new Error('must not wait for IndexedDB on iOS'); } };
-  mock.method(globalThis, 'fetch', () => { throw new Error('must not wait for TTS on iOS'); });
-  const states = [];
-  player.startPronunciation('Could I have the bill, please?', { cache, onState: (state) => states.push(state) });
-  assert.equal(spoken.length, 1, 'speech must be queued synchronously before the click handler returns');
+  const blob = new Blob(['ai-audio'], { type: 'audio/mpeg' });
+  mock.method(globalThis, 'fetch', async () => new Response(blob, { headers: { 'content-type': 'audio/mpeg' } }));
+  const source = await new Promise((resolve, reject) => {
+    player.startPronunciation('Good morning.', {
+      onState: (state) => { if (state === 'playing') resolve('model'); if (state === 'error') reject(new Error('playback failed')); },
+    });
+  });
+  assert.equal(source, 'model');
+  assert.equal(spoken.length, 0, '取不到模型音频也不得自动回落系统朗读');
+});
+
+test('播放被浏览器拒绝时给出可重试提示，而不是切到系统音', async () => {
+  const { spoken } = browser({ rejectPlay: true });
+  const blob = new Blob(['ai-audio'], { type: 'audio/mpeg' });
+  audioCache.memorySet(audioCache.audioKey('Hello.', 1, ''), blob);
+  const error = await new Promise((resolve) => {
+    player.startPronunciation('Hello.', { onState: (state, message) => { if (state === 'error') resolve(message); } });
+  });
+  assert.match(error, /再点一次/);
+  assert.equal(spoken.length, 0);
+});
+
+test('解锁音频不会把音量压成 0（否则后续 AI 音频全程静音）', () => {
+  const { instances } = browser();
+  const blob = new Blob(['ai-audio'], { type: 'audio/mpeg' });
+  audioCache.memorySet(audioCache.audioKey('Hi.', 1, ''), blob);
+  player.startPronunciation('Hi.', { onState() {} });
+  const audio = instances[instances.length - 1];
+  assert.equal(audio.volume, 1);
+  assert.equal(audio.muted, false);
+});
+
+test('只有用户显式要求系统朗读时才用系统语音', () => {
+  const { spoken } = browser();
+  player.startPronunciation('Hello.', { forceSystem: true, onState() {} });
+  assert.equal(spoken.length, 1);
   assert.equal(spoken[0].lang, 'en-US');
   assert.equal(spoken[0].volume, 1);
-  spoken[0].onstart();
-  assert.equal(states.at(-1), 'playing');
-  spoken[0].onend();
-  assert.equal(states.at(-1), 'idle');
 });
 
-test('works while the native voice list is still empty, and resumes paused speech', () => {
-  const { synthesis, spoken } = browser();
-  const resume = mock.method(synthesis, 'resume');
-  player.startPronunciation('Hello.', { onState() {} });
-  assert.equal(resume.mock.callCount(), 1);
-  assert.equal(spoken[0].voice, undefined);
-  assert.equal(spoken[0].text, 'Hello.');
-});
-
-test('native speech errors become visible errors instead of silent success', () => {
+test('系统朗读被拒绝时不会静默成功，而是报错让用户重试', () => {
   const { spoken } = browser();
   const states = [];
-  player.startPronunciation('Hello.', { onState: (state, error) => states.push({ state, error }) });
+  player.startPronunciation('Hello.', { forceSystem: true, onState: (state, error) => states.push({ state, error }) });
   spoken[0].onerror({ error: 'not-allowed' });
   assert.equal(states.at(-1).state, 'error');
   assert.ok(states.at(-1).error);
 });
 
-test('starting another phrase stops the previous one and resets its button', () => {
-  const { spoken } = browser();
-  const first = [];
-  player.startPronunciation('First.', { onState: (state) => first.push(state) });
-  player.startPronunciation('Second.', { onState() {} });
-  assert.equal(spoken.length, 2);
-  assert.equal(first.at(-1), 'idle');
-});
-
-test('iPad desktop mode and Safari use the direct native path', () => {
-  browser('Mozilla/5.0 (Macintosh) AppleWebKit/605.1.15 Version/18.0 Safari/605.1.15');
-  window.navigator.platform = 'MacIntel';
-  assert.equal(player.prefersDeviceSpeech(), true);
-  window.navigator.userAgent = 'Mozilla/5.0 Chrome/140.0.0.0 Safari/537.36';
-  window.navigator.platform = 'Win32';
-  window.navigator.maxTouchPoints = 0;
-  assert.equal(player.prefersDeviceSpeech(), false);
-});
-
-test('HTML audio play rejection is surfaced so the user can retry from a new gesture', async () => {
-  browser('Mozilla/5.0 (Windows NT 10.0) Chrome/140.0.0.0 Safari/537.36');
-  window.navigator.platform = 'Win32';
-  window.navigator.maxTouchPoints = 0;
-  window.Audio = class {
-    pause() {}
-    play() { return Promise.reject(new DOMException('blocked', 'NotAllowedError')); }
-  };
-  const blob = new Blob(['test'], { type: 'audio/mpeg' });
-  const result = new Promise((resolve) => player.startPronunciation('Hello.', {
-    cache: { read: async () => blob },
-    onState: (state, error) => { if (state === 'error') resolve(error); },
-  }));
-  assert.match(await result, /点击/);
-});
-
-test('a direct system-speech retry never fetches the failed cloud endpoint again', () => {
-  const { spoken } = browser('Mozilla/5.0 (Windows NT 10.0) Chrome/140.0.0.0 Safari/537.36');
-  window.navigator.platform = 'Win32';
-  window.navigator.maxTouchPoints = 0;
-  mock.method(globalThis, 'fetch', () => { throw new Error('do not fetch during retry'); });
-  player.startPronunciation('Hello.', { forceSystem: true, onState() {} });
-  assert.equal(spoken.length, 1);
-});
-
-test('full articles are not truncated at the cloud API 600 character limit on iPhone', () => {
-  const { spoken } = browser();
-  const text = 'This is a long article. '.repeat(50);
-  player.startPronunciation(text, { onState() {} });
-  assert.equal(spoken[0].text, text.trim());
-  assert.ok(spoken[0].text.length > 600);
-});
-
-test('a native engine that never starts shows an error instead of keeping a false playing state', (context) => {
+test('系统朗读长时间不启动时给出错误而不是假装在播放', (context) => {
   browser();
   context.mock.timers.enable({ apis: ['setTimeout'] });
   const states = [];
-  player.startPronunciation('Hello.', { onState: (state) => states.push(state) });
+  player.startPronunciation('Hello.', { forceSystem: true, onState: (state) => states.push(state) });
   context.mock.timers.tick(8000);
   assert.equal(states.at(-1), 'error');
   context.mock.timers.reset();

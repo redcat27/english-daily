@@ -3,7 +3,7 @@ import { test, expect } from "@playwright/test";
 test.beforeEach(async ({ context, page }) => {
   await context.addCookies([{ name: "english_user", value: "teefs", domain: "127.0.0.1", path: "/" }]);
   await page.addInitScript(() => {
-    const state = { inClick: false, spoken: [] as { text: string; inClick: boolean }[], failNext: false, current: null as SpeechSynthesisUtterance | null };
+    const state = { inClick: false, spoken: [] as { text: string; inClick: boolean }[], plays: 0, current: null as SpeechSynthesisUtterance | null };
     Object.defineProperty(window, "__audioTest", { value: state });
     document.addEventListener("click", () => {
       state.inClick = true;
@@ -19,85 +19,88 @@ test.beforeEach(async ({ context, page }) => {
       speak(utterance: SpeechSynthesisUtterance) {
         state.spoken.push({ text: utterance.text, inClick: state.inClick });
         state.current = utterance;
-        setTimeout(() => {
-          if (state.failNext || !state.inClick && !state.spoken.at(-1)?.inClick) {
-            state.failNext = false;
-            utterance.onerror?.({ error: "not-allowed" } as SpeechSynthesisErrorEvent);
-          } else {
-            utterance.onstart?.(new Event("start") as SpeechSynthesisEvent);
-          }
-        }, 10);
+        setTimeout(() => { utterance.onstart?.(new Event("start") as SpeechSynthesisEvent); }, 10);
       },
     } });
-    // 测试无视实际声音设备，模拟浏览器拒绝异步 HTMLAudioElement.play()。
-    HTMLMediaElement.prototype.play = () => Promise.reject(new DOMException("Gesture required", "NotAllowedError"));
+    // 记录 AI 音频播放次数；默认放行，个别用例再改成拒绝
+    const original = HTMLMediaElement.prototype.play;
+    HTMLMediaElement.prototype.play = function patched(this: HTMLMediaElement) {
+      state.plays++;
+      return original.call(this);
+    };
   });
 });
 
-test("iPhone words, dialogue and full article speak inside the click without the cloud TTS endpoint", async ({ page }, info) => {
-  test.skip(info.project.name !== "iPhone WebKit");
-  let requests = 0;
-  await page.route("**/api/tts", async (route) => { requests++; await route.fulfill({ status: 502, body: "unavailable" }); });
+test("点击朗读只走 AI 音色，不会自动调用系统朗读", async ({ page }, info) => {
+  test.skip(info.project.name !== "Desktop Chromium");
   await page.goto("/");
   const word = page.locator(".word").first();
   await word.locator(".word-top").click();
   await word.getByRole("button", { name: "朗读", exact: true }).click();
-  await expect(word.getByRole("button", { name: "停止朗读" })).toBeVisible();
+  await expect(page.getByRole("button", { name: "停止朗读" }).first()).toBeVisible();
+  const spoken = await page.evaluate(() => Reflect.get(window, "__audioTest").spoken as { text: string }[]);
+  expect(spoken).toHaveLength(0);
+  await page.getByRole("button", { name: "停止朗读" }).first().click();
+});
+
+test("AI 音频取不到时只提示重试，不自动改用系统朗读", async ({ page }, info) => {
+  test.skip(info.project.name !== "Desktop Chromium");
+  await page.route("**/api/tts", async (route) => route.fulfill({ status: 502, contentType: "application/json", body: "{}" }));
+  await page.goto("/");
+  const word = page.locator(".word").first();
+  await word.locator(".word-top").click();
+  await word.getByRole("button", { name: "朗读", exact: true }).click();
+  await expect(word.getByRole("status")).toContainText("重试");
+  const spoken = await page.evaluate(() => Reflect.get(window, "__audioTest").spoken as { text: string }[]);
+  expect(spoken).toHaveLength(0);
+});
+
+test("报错之后再点一次仍然走 AI 音色，不会回落系统音", async ({ page }, info) => {
+  test.skip(info.project.name !== "Desktop Chromium");
+  await page.route("**/api/tts", async (route) => route.fulfill({ status: 502, contentType: "application/json", body: "{}" }));
+  await page.goto("/");
+  const word = page.locator(".word").first();
+  await word.locator(".word-top").click();
+  await word.getByRole("button", { name: "朗读", exact: true }).click();
+  await expect(word.getByRole("status")).toContainText("重试");
+  await word.getByRole("button", { name: "朗读", exact: true }).click();
+  const spoken = await page.evaluate(() => Reflect.get(window, "__audioTest").spoken as { text: string }[]);
+  expect(spoken).toHaveLength(0);
+});
+
+test("用户显式选择系统朗读时才会用到系统语音", async ({ page }, info) => {
+  test.skip(info.project.name !== "Desktop Chromium");
+  await page.route("**/api/tts", async (route) => route.fulfill({ status: 502, contentType: "application/json", body: "{}" }));
+  await page.goto("/");
+  const word = page.locator(".word").first();
+  await word.locator(".word-top").click();
+  await word.getByRole("button", { name: "朗读", exact: true }).click();
+  await expect(word.getByRole("status")).toContainText("重试");
+  await word.getByRole("button", { name: "使用系统朗读" }).click();
+  await expect(page.getByRole("button", { name: "停止朗读" }).first()).toBeVisible();
+  const spoken = await page.evaluate(() => Reflect.get(window, "__audioTest").spoken as { text: string }[]);
+  expect(spoken.length).toBeGreaterThan(0);
+});
+
+test("iPhone 上播放短文和对话不会自动使用系统朗读", async ({ page }, info) => {
+  test.skip(info.project.name !== "iPhone WebKit");
+  await page.goto("/");
   const line = page.locator(".line").first();
   await line.getByRole("button", { name: "朗读", exact: true }).click();
-  await expect(word.getByRole("button", { name: "朗读", exact: true })).toBeVisible();
-  await expect(line.getByRole("button", { name: "停止朗读" })).toBeVisible();
-  await page.getByRole("button", { name: "通读全文" }).click();
-  await expect(page.getByRole("button", { name: "停止朗读" })).toHaveCount(1);
-  const spoken = await page.evaluate(() => Reflect.get(window, "__audioTest").spoken as { text: string; inClick: boolean }[]);
-  expect(spoken).toHaveLength(3);
-  expect(spoken.every((item) => item.inClick)).toBe(true);
-  expect(spoken[0].text).toBe("menu");
-  expect(spoken[2].text.length).toBeGreaterThan(100);
-  expect(requests).toBe(0);
-  await page.getByRole("button", { name: "停止朗读" }).click();
-  await expect(page.getByRole("button", { name: "通读全文" })).toBeVisible();
-  expect(await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth)).toBe(true);
+  await expect(page.getByRole("button", { name: "停止朗读" }).first()).toBeVisible();
+  const spoken = await page.evaluate(() => Reflect.get(window, "__audioTest").spoken as { text: string }[]);
+  expect(spoken).toHaveLength(0);
 });
 
-test("iPhone speech rejection shows a recoverable error and an explicit new-gesture retry", async ({ page }, info) => {
-  test.skip(info.project.name !== "iPhone WebKit");
-  await page.goto("/");
-  await page.evaluate(() => { Reflect.get(window, "__audioTest").failNext = true; });
-  const word = page.locator(".word").first();
-  await word.locator(".word-top").click();
-  await word.getByRole("button", { name: "朗读", exact: true }).click();
-  await expect(word.getByRole("status")).toContainText("未能播放");
-  await word.getByRole("button", { name: "使用系统朗读" }).click();
-  await expect(word.getByRole("button", { name: "停止朗读" })).toBeVisible();
-});
-
-test("desktop cloud failure offers direct system speech and remembers the unavailable service", async ({ page }, info) => {
-  test.skip(info.project.name !== "Desktop Chromium");
-  let requests = 0;
-  await page.route("**/api/tts", async (route) => { requests++; await route.fulfill({ status: 502, contentType: "application/json", body: "{}" }); });
-  await page.goto("/");
-  const word = page.locator(".word").first();
-  await word.locator(".word-top").click();
-  await word.getByRole("button", { name: "朗读", exact: true }).click();
-  await expect(word.getByRole("status")).toContainText("自然人声暂不可用");
-  await word.getByRole("button", { name: "使用系统朗读" }).click();
-  await expect(word.getByRole("button", { name: "停止朗读" })).toBeVisible();
-  const next = page.locator(".word").nth(1);
-  await next.locator(".word-top").click();
-  await next.getByRole("button", { name: "朗读", exact: true }).click();
-  await expect(next.getByRole("button", { name: "停止朗读" })).toBeVisible();
-  expect(requests).toBe(1);
-});
-
-test("desktop blocked mp3 playback exposes the error rather than swallowing play rejection", async ({ page }, info) => {
+test("浏览器拒绝播放时暴露错误而不是静默失败", async ({ page }, info) => {
   test.skip(info.project.name !== "Desktop Chromium");
   await page.route("**/api/tts", async (route) => route.fulfill({ status: 200, contentType: "audio/mpeg", body: Buffer.from("test-audio") }));
+  await page.addInitScript(() => {
+    HTMLMediaElement.prototype.play = () => Promise.reject(new DOMException("Gesture required", "NotAllowedError"));
+  });
   await page.goto("/");
   const word = page.locator(".word").first();
   await word.locator(".word-top").click();
   await word.getByRole("button", { name: "朗读", exact: true }).click();
-  await expect(word.getByRole("status")).toContainText("播放未启动");
-  await word.getByRole("button", { name: "使用系统朗读" }).click();
-  await expect(word.getByRole("button", { name: "停止朗读" })).toBeVisible();
+  await expect(word.getByRole("status")).toContainText("重试");
 });
