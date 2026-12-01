@@ -241,7 +241,7 @@ export default function LessonApp({ user, data }: Props) {
     const timer = setTimeout(() => {
       setPrefetch({ loaded: 0, total: texts.length });
       void primePronunciations(texts, currentSpeed, (loaded, total) => setPrefetch({ loaded, total }));
-    }, 600);
+    }, 150);
     return () => clearTimeout(timer);
   }, [lesson, review, data?.nextLesson, speed]);
 

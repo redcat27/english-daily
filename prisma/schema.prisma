@@ -100,6 +100,17 @@ model GenerationTask {
   @@map("generation_tasks")
 }
 
+model TtsCache {
+  key       String   @id @db.VarChar(64)
+  bytes     Bytes
+  size      Int      @default(0)
+  createdAt DateTime @default(now())
+
+  @@index([createdAt])
+  @@schema("english")
+  @@map("tts_cache")
+}
+
 model ReviewEvent {
   id        String   @id @default(cuid())
   userId    String
@@ -132,3 +143,4 @@ model Feedback {
   @@schema("english")
   @@map("feedbacks")
 }
+

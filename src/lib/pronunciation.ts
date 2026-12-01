@@ -16,7 +16,6 @@ type Options = {
 type Playback = { stop: () => void; utterance?: SpeechSynthesisUtterance };
 
 let active: Playback | undefined;
-let cloudUnavailableUntil = 0;
 
 const sourceListeners = new Set<(source: AudioSource) => void>();
 
@@ -38,6 +37,61 @@ export function prefersDeviceSpeech(): boolean {
   return /iPhone|iPad|iPod/.test(userAgent) || (platform === "MacIntel" && maxTouchPoints > 1);
 }
 
+// iOS 解锁：HTMLMediaElement 在用户手势之外调用 play() 会被拒绝。
+// 先在点击手势里同步播一段 50ms 静音，之后异步拿到模型音频也能正常播放。
+let unlocked = false;
+
+function silentWav(): Blob {
+  const sampleRate = 8000;
+  const samples = 400; // 50ms
+  const buffer = new ArrayBuffer(44 + samples * 2);
+  const view = new DataView(buffer);
+  const writeText = (offset: number, text: string) => {
+    for (let i = 0; i < text.length; i += 1) view.setUint8(offset + i, text.charCodeAt(i));
+  };
+  writeText(0, "RIFF");
+  view.setUint32(4, 36 + samples * 2, true);
+  writeText(8, "WAVE");
+  writeText(12, "fmt ");
+  view.setUint32(16, 16, true);
+  view.setUint16(20, 1, true);
+  view.setUint16(22, 1, true);
+  view.setUint32(24, sampleRate, true);
+  view.setUint32(28, sampleRate * 2, true);
+  view.setUint16(32, 2, true);
+  view.setUint16(34, 16, true);
+  writeText(36, "data");
+  view.setUint32(40, samples * 2, true);
+  return new Blob([buffer], { type: "audio/wav" });
+}
+
+/** 在用户手势里同步调用，解锁后续异步播放 */
+export function unlockAudio() {
+  if (unlocked || typeof window === "undefined") return;
+  unlocked = true;
+  try {
+    const audio = getModelAudio();
+    const url = URL.createObjectURL(silentWav());
+    audio.pause();
+    audio.src = url;
+    audio.volume = 0;
+    const result = audio.play();
+    if (result && typeof result.then === "function") {
+      result.catch(() => undefined);
+    }
+    setTimeout(() => {
+      try {
+        audio.removeAttribute("src");
+        URL.revokeObjectURL(url);
+      } catch {
+        /* ignore */
+      }
+    }, 800);
+  } catch {
+    /* ignore */
+  }
+}
+
 export function stopPronunciation() {
   active?.stop();
 }
@@ -48,7 +102,7 @@ export function primePronunciations(
   speed = 1,
   onProgress?: (loaded: number, total: number) => void
 ) {
-  return prefetchAudio(texts, { concurrency: 4, speed, onDone: onProgress });
+  return prefetchAudio(texts, { concurrency: 6, speed, onDone: onProgress });
 }
 
 // iOS 对游离的 Audio 元素很挑：必须挂在文档里，而且要复用同一个元素，
@@ -174,6 +228,9 @@ export function startPronunciation(text: string, options: Options): () => void {
     return () => playback.stop();
   }
 
+  // 在用户手势里同步解锁音频会话，之后异步播放模型音频也能成功
+  unlockAudio();
+
   const speed = options.speed ?? 1;
   const hint = options.phonetic || "";
   const cacheKey = audioKey(text, speed, hint);
@@ -188,9 +245,7 @@ export function startPronunciation(text: string, options: Options): () => void {
       report,
       (error) => {
         if (!error) return finish();
-        // 模型音频播不了，退回系统朗读，保证有声音
-        cleanup = () => {};
-        speakNow("system");
+        finish("AI 音频播放失败，请再点一次重试。");
       },
       (fn) => {
         cleanup = fn;
@@ -199,17 +254,10 @@ export function startPronunciation(text: string, options: Options): () => void {
     return () => playback.stop();
   }
 
-  // 2) iOS 且还没预取到：先用系统朗读保证有声音，同时后台把模型音频备好
-  if (prefersDeviceSpeech()) {
+  // 2) 用户显式要求系统朗读（默认永远用 AI 音色）
+  if (options.forceSystem) {
     options.onSource?.("system");
     notifySource("system");
-    speakNow("system");
-    void prefetchAudio([{ text, phonetic: hint }], { concurrency: 1, speed });
-    return () => playback.stop();
-  }
-
-  // 3) 桌面/安卓：走云端模型音频
-  if (options.forceSystem || Date.now() < cloudUnavailableUntil) {
     speakNow("system");
     return () => playback.stop();
   }
@@ -233,8 +281,7 @@ export function startPronunciation(text: string, options: Options): () => void {
           signal: AbortSignal.any([abort.signal, AbortSignal.timeout(10000)]),
         });
         if (!response.ok || !response.headers.get("content-type")?.startsWith("audio/")) {
-          cloudUnavailableUntil = Date.now() + 5 * 60000;
-          finish("自然人声暂不可用，请点击“使用系统朗读”。");
+          finish("AI 音频暂时取不到，请稍后再点一次。");
           return;
         }
         blob = await response.blob();
@@ -249,15 +296,14 @@ export function startPronunciation(text: string, options: Options): () => void {
         report,
         (error) => {
           if (!error) return finish();
-          cleanup = () => {};
-          speakNow("system");
+          finish("AI 音频播放失败，请再点一次重试。");
         },
         (fn) => {
           cleanup = fn;
         }
       );
     } catch {
-      if (!cancelled) finish("播放未启动，请点击“使用系统朗读”。");
+      if (!cancelled) finish("AI 音频加载失败，请再点一次重试。");
     }
   })();
 
@@ -265,3 +311,4 @@ export function startPronunciation(text: string, options: Options): () => void {
 }
 
 export { cacheGet, cachePut };
+
